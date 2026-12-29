@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drive RAG</title>
+<style>
+  :root { --bg:#fff; --card:#f3f5f9; --text:#182033; --muted:#5a6478; --line:#d9deea; --accent:#2553c7; --on-accent:#fff; --error:#b3261e; color-scheme:light dark; }
+  @media (prefers-color-scheme:dark) { :root { --bg:#10141d; --card:#1a2030; --text:#e8ecf5; --muted:#a0aabf; --line:#2e374b; --accent:#8fb0ff; --on-accent:#0f1830; --error:#ff9b93; } }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:16px/1.6 system-ui,sans-serif; }
+  button,input { font:inherit; color:inherit; }
+  button { cursor:pointer; background:none; border:1px solid var(--line); border-radius:10px; padding:8px 14px; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.55; cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  a { color:var(--accent); overflow-wrap:anywhere; }
+  header { display:flex; align-items:center; gap:8px; padding:12px 24px; }
+  header strong { margin-right:auto; }
+  header button { font-size:14px; }
+  #sync-note { font-size:14px; color:var(--muted); }
+  #chat { flex:1; min-height:0; overflow-y:auto; padding:8px 24px; }
+  #chat > *, form, #welcome { width:100%; max-width:700px; margin-inline:auto; }
+  .item { padding:20px 0; }
+  .item + .item { border-top:1px solid var(--line); }
+  .question { font-size:20px; line-height:1.35; font-weight:650; margin:0 0 8px; overflow-wrap:anywhere; }
+  .answer { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .waiting { color:var(--muted); }
+  .error { color:var(--error); }
+  .sources { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:14px; }
+  .sources > * { background:var(--card); border-radius:8px; padding:4px 10px; }
+  #bottom { padding:12px 24px 24px; }
+  form { display:flex; gap:8px; border:1px solid var(--line); border-radius:16px; padding:8px; background:var(--card); }
+  form:focus-within { border-color:var(--accent); }
+  input { flex:1; min-width:0; border:0; outline:0; background:none; padding:8px 12px; }
+  #send { background:var(--accent); color:var(--on-accent); border:0; font-weight:600; padding:8px 20px; }
+  #welcome { text-align:center; }
+  h1 { font-size:36px; line-height:1.15; letter-spacing:-.02em; margin:0 0 8px; text-wrap:balance; }
+  #welcome p { color:var(--muted); margin:0 0 24px; }
+  #examples { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; max-width:700px; margin:16px auto 0; }
+  #examples button { font-size:14px; }
+  /* before the first question everything sits in the middle of the page */
+  body.start #chat { flex:0; padding:0; }
+  body.start { justify-content:flex-start; }
+  body.start #welcome { margin-top:20dvh; padding:0 24px; }
+  body:not(.start) #welcome, body:not(.start) #examples { display:none; }
+  dialog { width:min(560px,calc(100vw - 32px)); max-height:80dvh; padding:24px; border:1px solid var(--line); border-radius:16px; background:var(--bg); color:var(--text); }
+  dialog::backdrop { background:rgb(10 14 24 / .5); }
+  dialog header { padding:0 0 8px; font-size:20px; }
+  h2 { font-size:14px; margin:20px 0 4px; color:var(--muted); font-weight:600; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { padding:4px 0; }
+  li small { display:block; font-size:14px; color:var(--muted); }
+  @media (max-width:600px) { header { padding:12px 16px; flex-wrap:wrap; } #sync-note { order:1; width:100%; } #sync-note:empty { display:none; } #chat { padding:8px 16px; } #bottom { padding:8px 16px 16px; } body.start #welcome { margin-top:10dvh; } h1 { font-size:28px; } }
+</style>
+</head>
+<body class="start">
+<header>
+  <strong>Drive RAG</strong>
+  <span id="sync-note" role="status"></span>
+  <button id="open-files">Files</button>
+  <button id="sync">Sync Drive</button>
+</header>
+<div id="welcome">
+  <h1>Ask your Google Drive</h1>
+  <p>Answers come only from your documents, with the source file.</p>
+</div>
+<main id="chat" aria-live="polite"></main>
+<div id="bottom">
+  <form id="form">
+    <input id="query" aria-label="Your question" placeholder="Ask a question" maxlength="1000" autocomplete="off" autofocus>
+    <button id="send">Ask</button>
+  </form>
+  <div id="examples"></div>
+</div>
+<dialog id="files-box" aria-labelledby="files-title">
+  <header><strong id="files-title">Files</strong><button id="close-files">Close</button></header>
+  <div id="files"></div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const EXAMPLES = ["What is our refund policy?", "What should I do if I lose my laptop?",
+                  "How many earned leaves does an intern get?", "What is the CEO's salary?"];
+
+// Text from documents is always set as text, never as HTML.
+function add(parent, tag, text = "", className = "") {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  e.className = className;
+  parent.append(e);
+  return e;
+}
+
+function addFile(parent, name, url) {
+  const e = add(parent, /^https?:/.test(url || "") ? "a" : "span", name);
+  if (e.tagName === "A") { e.href = url; e.target = "_blank"; e.rel = "noopener"; }
+}
+
+async function call(path, options) {
+  let r;
+  try { r = await fetch(path, options); }
+  catch { throw new Error("The app is not running. Start it and try again."); }
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : "Please enter a longer question.");
+  return body;
+}
+
+async function loadFiles() {
+  const files = await call("/documents");
+  files.sort((a, b) => a.file_name.localeCompare(b.file_name));
+  $("open-files").textContent = $("files-title").textContent = `Files (${files.length})`;
+  $("files").replaceChildren();
+  if (!files.length) add($("files"), "p", "Nothing here yet. Sync to load your files.");
+  const groups = {};
+  for (const f of files) (groups[f.status === "indexed" ? f.folder || "Main folder" : "Skipped"] ??= []).push(f);
+  const last = name => name === "Skipped";
+  for (const name of Object.keys(groups).sort((a, b) => last(a) - last(b) || a.localeCompare(b))) {
+    add($("files"), "h2", name);
+    const list = add($("files"), "ul");
+    for (const f of groups[name]) {
+      const li = add(list, "li");
+      addFile(li, f.file_name, f.url);
+      if (f.status !== "indexed") add(li, "small", f.detail);
+    }
+  }
+}
+
+async function followSync(previous) {
+  $("sync").disabled = true;
+  $("sync-note").textContent = "Syncing…";
+  try {
+    let s;
+    // until the new sync has replaced the previous result and finished
+    while ((s = await call("/sync-drive/status")).status === "running" || (previous && s.started_at === previous)
+           || s.status === "never_run") await new Promise(r => setTimeout(r, 1000));
+    if (s.status === "failed") throw new Error(s.error);
+    const changes = ["added", "updated", "renamed", "deleted"].filter(k => s[k]?.length).map(k => `${s[k].length} ${k}`);
+    $("sync-note").textContent = changes.length ? `Done: ${changes.join(", ")}.` : "Done: nothing has changed.";
+    await loadFiles();
+  } catch (e) { $("sync-note").textContent = e.message; }
+  $("sync").disabled = false;
+}
+
+$("sync").onclick = async () => {
+  $("sync").disabled = true;
+  let before;
+  try {
+    before = (await call("/sync-drive/status")).started_at;
+    await call("/sync-drive?background=true", {method: "POST"});
+  }
+  catch (e) { $("sync-note").textContent = e.message; $("sync").disabled = false; return; }
+  followSync(before);
+};
+
+async function ask(query) {
+  if (!query.trim() || $("send").disabled) return;
+  document.body.classList.remove("start");
+  $("send").disabled = true;
+  $("query").value = "";
+  const item = add($("chat"), "section", "", "item");
+  add(item, "p", query, "question");
+  const box = add(item, "div", "Searching your documents…", "answer waiting");
+  item.scrollIntoView({block: "end"});
+  try {
+    const r = await call("/ask", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({query})});
+    box.textContent = r.answer;
+    if (r.sources.length) {
+      const line = add(item, "div", "", "sources");
+      for (const name of r.sources) addFile(line, name, r.citations.find(c => c.file_name === name)?.url);
+    }
+  } catch (e) { box.textContent = e.message; box.classList.add("error"); }
+  box.classList.remove("waiting");
+  $("send").disabled = false;
+  item.scrollIntoView({block: "end"});
+  $("query").focus();
+}
+
+$("open-files").onclick = () => $("files-box").showModal();
+$("close-files").onclick = () => $("files-box").close();
+$("files-box").onclick = e => { if (e.target === $("files-box")) $("files-box").close(); };
+$("form").onsubmit = e => { e.preventDefault(); ask($("query").value); };
+for (const q of EXAMPLES) add($("examples"), "button", q).onclick = () => ask(q);
+loadFiles().catch(e => { $("sync-note").textContent = e.message; });
+call("/sync-drive/status").then(s => { if (s.status === "running") followSync(); }).catch(() => {});
+</script>
+</body>
+</html>
