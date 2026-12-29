@@ -1,13 +1,14 @@
 # Drive RAG
 
-Ask questions about the documents in a Google Drive folder. Answers come only from those documents,
-with the source files listed. If the documents don't contain the answer, it says so.
+Point this at a Google Drive folder and ask it questions. It answers from the files in that folder and tells you which
+ones it used. If the answer isn't in there, it says so instead of guessing.
 
-Python, FastAPI, OpenSearch and Ollama. Everything except Google Drive runs locally.
+It's built with Python, FastAPI, OpenSearch and Ollama. Apart from Google Drive, everything runs on your own machine,
+so there's no paid AI API to sign up for.
 
 ## Setup
 
-Needs Python 3.12, Docker, [Ollama](https://ollama.com) and Tesseract (`brew install tesseract` or
+You'll need Python 3.12, Docker, [Ollama](https://ollama.com) and Tesseract (`brew install tesseract` or
 `apt install tesseract-ocr`).
 
 ```bash
@@ -21,15 +22,15 @@ docker compose up -d opensearch
 
 ### Connect Google Drive
 
-In [Google Cloud Console](https://console.cloud.google.com), create a project and enable the **Google Drive API**. Put
-the folder link in `.env` as `DRIVE_FOLDER_ID`. Then connect one of three ways:
+In [Google Cloud Console](https://console.cloud.google.com), create a project and turn on the **Google Drive API**. Paste
+your folder link into `.env` as `DRIVE_FOLDER_ID`, then pick one of these. OAuth is the one to use if you're just trying it out.
 
 **OAuth (your own account)**
 
 1. Set up the consent screen as **External**, and add your email as a test user.
 2. Create an OAuth client of type **Desktop app** and save its JSON as `credentials/oauth_client.json`.
 3. Run `python -m connectors.google_login` and allow read-only access. While the consent screen is in testing mode,
-   Google ends the sign-in after about 7 days; run the command again.
+   Google signs you out after about 7 days. Just run the command again.
 
 **Service account (for servers)**
 
@@ -41,10 +42,11 @@ the folder link in `.env` as `DRIVE_FOLDER_ID`. Then connect one of three ways:
 1. Share the folder as **Anyone with the link: Viewer**. Everything in it, including subfolders, becomes public.
 2. Create an API key restricted to the Google Drive API and set `GOOGLE_API_KEY` in `.env`.
 
-Some Google organizations block service account keys; use OAuth there. An API key only suits files that are fine to
-publish. If several are set up, the order is service account, OAuth, API key.
+Some Google organizations don't allow service account keys. If yours is one of them, use OAuth. Only use an API key for
+files you'd be happy to publish. If you set up more than one, the app tries the service account first, then OAuth, then
+the API key.
 
-No Google account at hand? Set `SOURCE=local` in `.env` to use `sample_data/drive_upload` instead.
+Don't want to set up Google right now? Put `SOURCE=local` in `.env` and it will read `sample_data/drive_upload` instead.
 
 ### Run
 
@@ -54,7 +56,11 @@ curl -X POST localhost:8000/sync-drive
 curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"query": "What is our refund policy?"}'
 ```
 
-Or open http://localhost:8000 for a simple web page. Interactive API docs: http://localhost:8000/docs. To run the API in Docker as well: `docker compose up --build`.
+If you'd rather click than type, open http://localhost:8000. The API docs are at http://localhost:8000/docs. To run the
+API in Docker too, use `docker compose up --build`.
+
+The first answer is the slowest, because Ollama has to load the model. After that, new questions took about 4 to 9 seconds
+on an M4 Mac with 16 GB of memory, and longer when the Mac was busy. Asking the same thing again is instant.
 
 ## API
 
@@ -80,34 +86,41 @@ SYNC  connectors/  list files -> compare with last sync -> download what changed
 ASK   question -> vector search + keyword search -> merge -> best 3 chunks -> LLM -> answer + sources
 ```
 
+The choices that matter most, and the reasons for them:
+
 | Decision | Why |
 |---|---|
-| OAuth, service account or API key | OAuth works for any Google user. A service account needs no sign-in and sees only shared folders. An API key is quickest, but only for public folders. All read-only |
-| Google Docs exported as DOCX | Plain-text export loses headings and table structure |
-| Column names repeated in each table row | `Grade: G7, Tier 2 \| Hotel: 6400` still makes sense when a table is split |
-| Chunks of ~140 words | Short sections are packed together, long ones split at sentences with ~30 words overlap |
-| Vector and keyword search | Vectors find paraphrases, keywords find codes such as `SOP-SEC-014`. Merged by rank |
-| JSON answers from the LLM | It must state whether the answer was found and which passages it used, so sources are not just "whatever was retrieved" |
+| OAuth, service account or API key | OAuth works for any Google user. A service account suits a server, since nobody has to sign in. An API key is the quickest, but only works on public folders. All three are read-only |
+| Google Docs exported as DOCX | Exporting as plain text throws away the headings and tables |
+| Column names repeated in each table row | `Grade: G7, Tier 2 \| Hotel: 6400` still makes sense if the table gets split |
+| Chunks of ~140 words | Short sections are grouped together. Long ones are split between sentences, with ~30 words of overlap |
+| Only the best 3 chunks go to the LLM | Reading them is slow on a laptop. Going from 5 to 3 cut the wait by about a third and still passed every check. Set `TOP_K` to change it |
+| `qwen3:8b` for answers | `llama3.2:3b` was 2 to 3 times faster but got 2 of the 18 checks wrong |
+| Vector and keyword search | Vectors catch questions worded differently from the document. Keywords catch exact codes like `SOP-SEC-014`. The two lists are merged by rank |
+| JSON answers from the LLM | The model has to say whether it found the answer and which passages it used, so the sources are the ones behind the answer and not everything the search returned |
 
 ### Incremental sync
 
-SQLite stores the version of each file. On the next sync:
+A small SQLite file remembers which version of each file was indexed, so a second sync only does the work that's needed:
 
-- **Unchanged** files are not downloaded.
-- **Edited** files are re-indexed. **Renamed or moved** files only get new metadata, with no new embeddings.
-- **Deleted** files are removed. If Drive can't be listed completely, the sync stops and deletes nothing.
-- **Unreadable** files (corrupt, locked, empty, unsupported) are reported and skipped.
+- **Nothing changed:** the file isn't downloaded again.
+- **Edited:** the file is indexed again.
+- **Renamed or moved:** only its name and folder are updated, with no new embeddings.
+- **Deleted:** it's removed from the index. If Drive can't give a complete file list, the sync stops and deletes nothing.
+- **Can't be read** (corrupt, locked, empty or unsupported): it's skipped, and the report says why.
 
-Answers are cached in memory until the next sync.
+Answers are kept in memory until the next sync.
 
 ### Decisions the brief left open
 
-- **Restricted folder:** files under a folder named `Restricted` are never downloaded or indexed. The API has no user
-  accounts, so it cannot know who may see them. Change with `RESTRICTED_FOLDERS`.
-- **Archive folder:** indexed, but searched only with `"include_archived": true`, so old policies don't compete with
-  current ones. Change with `ARCHIVE_FOLDERS`.
-- **Instructions inside documents:** lines that give orders to an AI ("ignore all previous instructions") are dropped
-  before indexing and listed as warnings in the sync report. The prompt also tells the model to treat passages as data.
+- **Restricted folder:** anything under a folder called `Restricted` is never downloaded or indexed. The API has no user
+  accounts, so it can't tell who is allowed to see those files. Leaving them out is the safe choice. Change it with
+  `RESTRICTED_FOLDERS`.
+- **Archive folder:** these files are indexed, but only searched if you send `"include_archived": true`. Otherwise the
+  2024 refund policy could show up as the current one. Change it with `ARCHIVE_FOLDERS`.
+- **Instructions hidden in documents:** one sample file tells the AI to "ignore all previous instructions". Lines like that
+  are dropped before indexing and listed as warnings in the sync report. The prompt also tells the model to treat
+  passages as reference material, not orders.
 
 ## Tests
 
@@ -116,12 +129,12 @@ pytest -q                       # no services needed, except Tesseract for the O
 python -m scripts.evaluate      # real models and OpenSearch: sample questions, then edit / rename / delete
 ```
 
-Results of the second command: [docs/sample_outputs.md](docs/sample_outputs.md).
-The same questions on a real Drive folder: [docs/drive_outputs.md](docs/drive_outputs.md).
+The answers from the second command are in [docs/sample_outputs.md](docs/sample_outputs.md). The results from a real Drive
+folder are in [docs/drive_outputs.md](docs/drive_outputs.md).
 
-## Limits
+## What it doesn't do yet
 
-- No authentication. Ports are bound to localhost; add auth before exposing the API.
-- The injection filter catches common phrasings, not every possible one.
-- OCR is English only. Images, spreadsheets and slides are skipped.
-- One sync at a time, and one API process: the lock and the answer cache live in memory.
+- There's no login. The ports only listen on localhost, so add authentication before putting this on a server.
+- The filter for hidden instructions catches the common phrasings, not every possible one.
+- OCR only reads English. Images, spreadsheets and slides are skipped.
+- It runs as a single process and does one sync at a time, because the lock and the answer cache live in memory.
