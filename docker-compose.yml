@@ -1,0 +1,33 @@
+services:
+  opensearch:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"  # local use only, which is why the port is bound to 127.0.0.1
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["127.0.0.1:9200:9200"]
+    volumes: [opensearch-data:/usr/share/opensearch/data]
+    healthcheck:
+      test: curl -sf http://localhost:9200/_cluster/health || exit 1
+      interval: 5s
+      retries: 24
+
+  api:
+    build: .
+    env_file: [{path: .env, required: false}]
+    environment:
+      OPENSEARCH_URL: http://opensearch:9200
+      OLLAMA_URL: http://host.docker.internal:11434  # Ollama runs on the host, where it can use the GPU
+      GOOGLE_CREDENTIALS: /app/credentials/service_account.json
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - ./credentials:/app/credentials:ro
+      - api-data:/app/data
+    depends_on:
+      opensearch: {condition: service_healthy}
+
+volumes:
+  opensearch-data:
+  api-data:
