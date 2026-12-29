@@ -6,6 +6,8 @@ ones it used. If the answer isn't in there, it says so instead of guessing.
 It's built with Python, FastAPI, OpenSearch and Ollama. Apart from Google Drive, everything runs on your own machine,
 so there's no paid AI API to sign up for.
 
+**Demo video:** [Drive-RAG-Demo.mp4](https://github.com/bhavesh-210/drive-rag/releases/download/v1.0/Drive-RAG-Demo.mp4) (4 min 5 s)
+
 ## Setup
 
 You'll need Python 3.12, Docker, [Ollama](https://ollama.com) and Tesseract (`brew install tesseract` or
